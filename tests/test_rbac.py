@@ -968,7 +968,18 @@ class TestRBACSystemPrompt:
 
     def test_contains_department_members_lookup_guidance(self):
         assert "DEPARTMENT MEMBERS / ROSTER LOOKUPS" in self.prompt
-        assert "PUBLIC directory lookup on `v_public_employee_directory`" in self.prompt
+        assert "PUBLIC directory lookups on `v_public_employee_directory`" in self.prompt
+        assert "Show all employees across the organisation" in self.prompt
+        assert "How many active employees are in the company?" in self.prompt
+        assert "How many departments do we have?" in self.prompt
+
+    def test_security_guardrail_org_wide_public_directory_exemptions(self):
+        from module.security_guardrail import SecurityGuardrail
+        guardrail = SecurityGuardrail(MagicMock())
+        content = guardrail.system_prompt.content
+        assert "Show all employees across the organisation" in content
+        assert "How many departments do we have?" in content
+        assert "How many active employees are in the company?" in content
 
     def test_no_dml_instructions(self):
         assert "Do not drop tables" in self.prompt
@@ -1241,15 +1252,105 @@ class TestTeamViewsRBAC:
         )
         assert validate_sql_query(q, self.lm_hod_ctx) is None
 
-    def test_unscoped_company_wide_aggregation_blocked(self):
+    def test_public_company_wide_active_employee_count_allowed(self):
+        """BUG-005 Scenario 4: How many active employees are in the company?"""
         q = (
-            "SELECT COUNT(*) "
+            "SELECT COUNT(*) AS activeEmployees "
             "FROM `hcmatrix-utility-db`.`v_public_employee_directory` "
+            "WHERE companyId = 1 AND status != 'terminated';"
+        )
+        assert validate_sql_query(q, self.emp_ctx) is None
+        assert validate_sql_query(q, self.lm_hod_ctx) is None
+        assert validate_sql_query(q, self.admin_ctx) is None
+
+    def test_public_show_all_employees_across_organisation_allowed(self):
+        """BUG-005 Scenario 1: Show all employees across the organisation (including phoneNumber)."""
+        q = (
+            "SELECT fullName, designationName, departmentName, email, phoneNumber "
+            "FROM `hcmatrix-utility-db`.`v_public_employee_directory` "
+            "WHERE companyId = 1 AND status != 'terminated' "
+            "ORDER BY departmentName, fullName;"
+        )
+        assert validate_sql_query(q, self.emp_ctx) is None
+        assert validate_sql_query(q, self.lm_hod_ctx) is None
+
+    def test_public_count_and_list_all_departments_allowed(self):
+        """BUG-005 Scenarios 2 & 3: Count and list all departments across the company."""
+        q_count = (
+            "SELECT COUNT(*) AS totalDepartments "
+            "FROM `hcmatrix-utility-db`.`v_public_departments` "
             "WHERE companyId = 1;"
         )
-        err = validate_sql_query(q, self.lm_hod_ctx)
-        assert err is not None
-        assert "Company-wide aggregations" in err
+        q_list = (
+            "SELECT departmentName, departmentHeadName, employeeCount "
+            "FROM `hcmatrix-utility-db`.`v_public_departments` "
+            "WHERE companyId = 1 ORDER BY departmentName;"
+        )
+        assert validate_sql_query(q_count, self.emp_ctx) is None
+        assert validate_sql_query(q_list, self.emp_ctx) is None
+        assert validate_sql_query(q_count, self.lm_hod_ctx) is None
+
+    def test_multi_tenant_missing_company_id_blocked_for_all_roles(self):
+        """BUG-005 Area 5: Queries omitting companyId must be deterministically blocked even for Admin."""
+        q_pub = (
+            "SELECT fullName, departmentName "
+            "FROM `hcmatrix-utility-db`.`v_public_employee_directory` "
+            "WHERE status != 'terminated';"
+        )
+        for ctx in (self.emp_ctx, self.lm_hod_ctx, self.admin_ctx):
+            err = validate_sql_query(q_pub, ctx)
+            assert err is not None
+            assert "companyId" in err
+
+    def test_multi_tenant_cross_company_id_blocked_for_all_roles(self):
+        """BUG-005 Area 5: Queries targeting another companyId must be blocked for every role."""
+        q_other = (
+            "SELECT COUNT(*) "
+            "FROM `hcmatrix-utility-db`.`v_public_employee_directory` "
+            "WHERE companyId = 2 AND status != 'terminated';"
+        )
+        q_multi = (
+            "SELECT departmentName "
+            "FROM `hcmatrix-utility-db`.`v_public_departments` "
+            "WHERE companyId IN (1, 2);"
+        )
+        q_tautology = (
+            "SELECT fullName "
+            "FROM `hcmatrix-utility-db`.`v_public_employee_directory` "
+            "WHERE companyId = 1 OR 1=1;"
+        )
+        for ctx in (self.emp_ctx, self.lm_hod_ctx, self.admin_ctx):
+            assert "Cross-company" in validate_sql_query(q_other, ctx)
+            assert "Cross-company" in validate_sql_query(q_multi, ctx)
+            assert "Tautology" in validate_sql_query(q_tautology, ctx)
+
+    def test_restricted_company_wide_private_views_still_blocked(self):
+        """BUG-005 Privacy Check: Private/restricted views remain strictly RBAC-blocked."""
+        q_att = (
+            "SELECT AVG(workedHours) "
+            "FROM `hcmatrix-time-and-attendance-db`.`v_employee_daily_attendance` "
+            "WHERE companyId = 1;"
+        )
+        q_pay = (
+            "SELECT SUM(netPay) "
+            "FROM `hcmatrix-payroll-db`.`v_employee_payslips` "
+            "WHERE companyId = 1;"
+        )
+        q_emg = (
+            "SELECT * "
+            "FROM `hcmatrix-utility-db`.`v_employee_emergency_contacts` "
+            "WHERE companyId = 1 AND employeeId = 999;"
+        )
+        q_dept_summary = (
+            "SELECT * "
+            "FROM `hcmatrix-utility-db`.`v_department_summary` "
+            "WHERE companyId = 1;"
+        )
+        assert validate_sql_query(q_att, self.emp_ctx) is not None
+        assert validate_sql_query(q_pay, self.lm_hod_ctx) is not None
+        assert validate_sql_query(q_emg, self.emp_ctx) is not None
+        assert validate_sql_query(q_dept_summary, self.emp_ctx) is not None
+        assert validate_sql_query(q_dept_summary, self.lm_hod_ctx) is not None
 
 
 # ══════════════════════════════════════════════════════════════════════════════

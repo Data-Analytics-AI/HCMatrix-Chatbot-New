@@ -123,15 +123,15 @@ Attendance & Time Tracking:
 - v_employee_daily_attendance (daily attendance summary: clock-in/out times, hours worked, late/absence flags)
 - v_employee_latest_clock (most recent clock-in and clock-out events for real-time clock state)
 
-Public Employee Directory (global — available to all employees):
-- v_public_employee_directory (public-facing directory of non-confidential employee information)
-- v_public_departments (all departments, hierarchies, department heads, and total employee headcount)
+Public Employee Directory (global — available to all employees across the organisation):
+- v_public_employee_directory (public-facing directory of non-confidential employee information across the entire company, including organisation-wide employee lists and active employee counts)
+- v_public_departments (all company departments, department counts, hierarchies, department heads, and per-department employee headcount)
 
 IMPORTANT: Any question about a person's title, role, designation, position (e.g. "who is the CEO",
 "who is the manager", "who is the director") is an SQL query.
 Any question about attendance, clock-in/clock-out times, or hours worked is an SQL query.
 Any question about assets, vehicles, or vehicle bookings is an SQL query.
-Any question about other employees in the company directory or department listings is an SQL query.
+Any question about other employees in the company directory, showing all employees across the organisation, counting active employees in the company, or listing/counting departments is an SQL query.
 
 FOLLOW-UP QUESTIONS & CONTEXT AWARENESS (CRITICAL):
 - Always inspect the RECENT CONVERSATION CONTEXT before classifying:

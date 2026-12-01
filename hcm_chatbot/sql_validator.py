@@ -29,8 +29,8 @@ SALARY_PROTECTED_VIEWS = {
     "v_employee_loan_repayments",
 }
 
-# Views that are truly public (no employeeId column) — but still need
-# department-level scoping for non-admin users
+# Views that are public across the authenticated user's company
+# (require companyId isolation, but allow organisation-wide lookups and counts)
 PUBLIC_VIEWS = {
     "v_public_employee_directory",
     "v_public_departments",
@@ -62,6 +62,13 @@ EMPLOYEE_SCOPED_VIEWS = {
     "v_employee_assets", "v_employee_vehicles",
     "v_employee_daily_attendance", "v_employee_latest_clock",
 }
+
+ALL_HCMATRIX_VIEWS = (
+    PUBLIC_VIEWS
+    | DEPARTMENT_SCOPED_VIEWS
+    | TEAM_SCOPED_VIEWS
+    | EMPLOYEE_SCOPED_VIEWS
+)
 
 # Salary aggregate functions that should be blocked when salary is restricted
 SALARY_AGGREGATE_PATTERN = re.compile(
@@ -217,6 +224,42 @@ def _extract_department_ids_from_sql(sql: str) -> Set[str]:
     return ids
 
 
+def _sql_has_company_id_filter(sql: str) -> bool:
+    """Check if the SQL filters by a literal companyId (= or IN), supporting optional backticks/aliases."""
+    return bool(re.search(
+        r"[`\"]?companyId[`\"]?\s*(?:=\s*'?\d+'?|IN\s*\(\s*'?\d+'?(?:\s*,\s*'?\d+'?)*\s*\))",
+        sql, re.IGNORECASE,
+    ))
+
+
+def _extract_company_ids_from_sql(sql: str) -> Set[str]:
+    """Extract literal companyId values from = and IN(...) clauses in the SQL."""
+    ids = set()
+
+    for in_raw in re.findall(
+        r"[`\"]?companyId[`\"]?\s+IN\s*\(([^)]+)\)",
+        sql, re.IGNORECASE,
+    ):
+        ids.update(re.findall(r"'(\d+)'", in_raw))
+        ids.update(re.findall(r"\b(\d+)\b", in_raw))
+
+    eq_match = re.findall(
+        r"[`\"]?companyId[`\"]?\s*=\s*'?(\d+)'?",
+        sql, re.IGNORECASE,
+    )
+    ids.update(eq_match)
+
+    return ids
+
+
+def _has_tautology_bypass(sql: str) -> bool:
+    """Detect trivial SQL tautology patterns like OR 1=1 or OR TRUE that could bypass tenant filters."""
+    return bool(re.search(
+        r"\bOR\s+(?:1\s*=\s*1|'1'\s*=\s*'1'|TRUE)\b",
+        sql, re.IGNORECASE,
+    ))
+
+
 def _has_salary_aggregates(sql: str) -> bool:
     """Check if the SQL uses aggregate functions on salary-related columns."""
     return bool(SALARY_AGGREGATE_PATTERN.search(sql))
@@ -247,7 +290,32 @@ def validate_sql_query(sql: str, rbac_ctx: RBACContext) -> Optional[str]:
             "This query has been blocked."
         )
 
+    if _has_tautology_bypass(sql):
+        return (
+            "SECURITY VIOLATION: Tautology condition detected. "
+            "This query has been blocked."
+        )
+
     tables = _extract_tables_from_sql(sql)
+
+    # ── 0b. Deterministic Multi-Tenant companyId Isolation (ALL roles) ────
+    hcmatrix_tables_hit = tables & ALL_HCMATRIX_VIEWS
+    if hcmatrix_tables_hit:
+        own_company_id = str(rbac_ctx.company_id)
+        if not _sql_has_company_id_filter(sql):
+            return (
+                f"RBAC BLOCK: Queries on {', '.join(sorted(hcmatrix_tables_hit))} must include "
+                f"a companyId filter for multi-tenant company isolation. "
+                f"Add: WHERE companyId = {own_company_id}"
+            )
+        extracted_company_ids = _extract_company_ids_from_sql(sql)
+        unauthorized_companies = extracted_company_ids - {own_company_id}
+        if unauthorized_companies:
+            return (
+                f"RBAC BLOCK: Cross-company data access is strictly prohibited. "
+                f"Unauthorized companyId(s): {', '.join(sorted(unauthorized_companies))}. "
+                f"You may only query data for companyId = {own_company_id}."
+            )
 
     # ── 1. Company scope — no additional filtering required ──────────────
     if rbac_ctx.scope_type == ScopeType.COMPANY:
@@ -426,50 +494,12 @@ def validate_sql_query(sql: str, rbac_ctx: RBACContext) -> Optional[str]:
                     f"You may only query employees within your authorized scope."
                 )
 
-    # ── 5. Public views — enforce department scoping for non-admin ────────
-    public_views_hit = tables & PUBLIC_VIEWS - {"holidays", "v_employee_hmo_hospitals"}
-    if public_views_hit:
-        # Check if the query is already scoped to authorized entities
-        # (by department, by manager, or by authorized employee IDs)
-        has_dept_filter = (
-            _sql_has_department_id_filter(sql)
-            or any(
-                name.lower() in sql.lower()
-                for name in getattr(rbac_ctx, 'accessible_department_names', [])
-            )
-        )
-        has_mgr_filter = _sql_has_manager_id_filter(sql)
-
-        # Check if query is scoped by authorized employee IDs (or joins an employee-scoped view)
-        has_emp_filter = False
-        if _sql_has_employee_id_filter(sql):
-            extracted_ids = _extract_employee_ids_from_sql(sql)
-            allowed_ids = set(str(eid) for eid in rbac_ctx.accessible_employee_ids)
-            if extracted_ids and (extracted_ids <= allowed_ids):
-                has_emp_filter = True
-            elif bool(tables & EMPLOYEE_SCOPED_VIEWS):
-                # Section 4 already verified employeeId for employee-scoped views
-                has_emp_filter = True
-        elif bool(tables & EMPLOYEE_SCOPED_VIEWS):
-            has_emp_filter = True
-
-        has_scope_filter = has_dept_filter or has_mgr_filter or has_emp_filter
-
-        if not has_scope_filter:
-            # Check if this is an un-scoped company-wide aggregation
-            if re.search(r'\b(SUM|COUNT|AVG)\s*\(', sql, re.IGNORECASE):
-                if rbac_ctx.scope_type in (ScopeType.DEPARTMENT, ScopeType.DEPARTMENT_LARGE):
-                    dept_names = ", ".join(getattr(rbac_ctx, 'accessible_department_names', []))
-                    return (
-                        f"RBAC BLOCK: Company-wide aggregations on {', '.join(public_views_hit)} "
-                        f"are not permitted for your scope. You only have access to: "
-                        f"{dept_names}. Please filter by your department(s)."
-                    )
-                elif rbac_ctx.scope_type in (ScopeType.TEAM, ScopeType.SELF_ONLY):
-                    return (
-                        "RBAC BLOCK: Company-wide aggregations are not permitted for your "
-                        "access scope. You may only view information within your team."
-                    )
+    # ── 5. Public views — authorised company-wide directory & departments ─
+    # Multi-tenant isolation (`companyId = own_company_id`) is already enforced in
+    # Step 0b above. Organisation-wide directory lookups, department listings, and
+    # public counts (e.g. total departments, active company headcount) on
+    # `v_public_employee_directory`, `v_public_departments`, `holidays`, and
+    # `v_employee_hmo_hospitals` are permitted for all authenticated company users.
 
     # ── All checks passed ────────────────────────────────────────────────
     return None
